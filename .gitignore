@@ -1,0 +1,10 @@
+.DS_Store
+Darwin/gaster
+Linux/gaster
+work
+ipsws
+sshramdisk
+.irecovery
+*.log
+makeipsw_linux(old).sh
+makeipsw_linux(OTA unpack test).sh
