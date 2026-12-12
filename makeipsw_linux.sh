@@ -23,6 +23,34 @@ set -euo pipefail
 die()  { echo "ERROR: $*" >&2; exit 1; }
 warn() { echo "WARNING: $*" >&2; }
 
+check_zero_byte_ramdisk_bins() {
+    local ramdisk_dir="$1"
+    local targets=("asr" "hdik" "nvram" "syslogd")
+    local empty_files=()
+
+    if [[ -z "$ramdisk_dir" || ! -d "$ramdisk_dir" ]]; then
+        echo "ERROR: Ramdisk mount directory not found: '$ramdisk_dir'" >&2
+        return 1
+    fi
+
+    for bin_name in "${targets[@]}"; do
+        while IFS= read -r -d '' found_path; do
+            if [[ ! -s "$found_path" ]]; then
+                empty_files+=("$found_path")
+            fi
+        done < <(find "$ramdisk_dir" -type f -name "$bin_name" -print0 2>/dev/null)
+    done
+
+    if (( ${#empty_files[@]} > 0 )); then
+        echo "ERROR: Detected 0-byte placeholder binary(ies) in mounted ramdisk before asr64_patcher:" >&2
+        for f in "${empty_files[@]}"; do
+            echo "  - $f (0 bytes)" >&2
+        done
+        echo "HINT: Restore or replace these binaries in the ramdisk/IPSW source before running asr64_patcher." >&2
+        return 1
+    fi
+}
+
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$ROOT/Linux}"
 TEMPLATE="${TEMPLATE:-$ROOT/template.dmg}"
@@ -275,6 +303,13 @@ for identity in $(seq 0 $((n_ident - 1))); do
     sudo mount -t hfsplus -o loop,rw decrypted.dmg "$mnt" \
         || die "rw mount of ramdisk failed (journaled?). Consider libdmg-hfsplus 'hfsplus' instead."
 
+    if ! check_zero_byte_ramdisk_bins "$mnt"; then
+        sudo umount "$mnt" 2>/dev/null || true
+        rmdir "$mnt" 2>/dev/null || true
+        rm -f decrypted.dmg "${ipsw_restoretrustcache}.dec"
+        die "Aborting before asr64_patcher due to 0-byte ramdisk binary"
+    fi
+
     sudo "$BIN/asr64_patcher" "$mnt/usr/sbin/asr" "$mnt/usr/sbin/asr.patched"
     sudo mv "$mnt/usr/sbin/asr.patched" "$mnt/usr/sbin/asr"
 
@@ -311,3 +346,10 @@ sudo rm -rf work
 
 echo "Done! Output IPSW: $OUT"
 echo "Flash in pwned DFU using your Linux futurerestore build (specify SEP manually and verify SHSH/BuildManifest)."
+```[cite: 3]
+
+### Как проверить изменения:
+1. Запусти `bash -n makeipsw_linux.sh` — команда должна завершиться без ошибок с кодом возврата `0`.
+2. После обновления файла можешь сразу закоммитить и запушить его в ветку `main` (`git add makeipsw_linux.sh && git commit -m "Check for 0-byte ramdisk binaries before asr64_patcher" && git push`).
+
+<FollowUp label="Подготовить патч для автозамены 0-байтных бинарников из локальной папки?" query="Допиши в makeipsw_linux.sh автоматическую замену 0-байтных бинарников в ramdisk из локальной папки перед asr64_patcher."/>
