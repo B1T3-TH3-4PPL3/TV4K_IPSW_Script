@@ -23,10 +23,38 @@ set -euo pipefail
 die()  { echo "ERROR: $*" >&2; exit 1; }
 warn() { echo "WARNING: $*" >&2; }
 
+# ------------------------------------------------------------------ cleanup
+# One EXIT trap for everything: temp helper, download dir, and a still-mounted ramdisk.
+PLH=""
+DL_DIR=""
+MNT=""
+
+cleanup() {
+    local rc=$?
+    if [ -n "$MNT" ] && [ -d "$MNT" ]; then
+        if mountpoint -q "$MNT" 2>/dev/null; then
+            sudo umount "$MNT" 2>/dev/null || sudo umount -l "$MNT" 2>/dev/null || true
+        fi
+        rmdir "$MNT" 2>/dev/null || true
+    fi
+    [ -n "$PLH" ] && rm -f "$PLH"
+    [ -n "$DL_DIR" ] && rm -rf "$DL_DIR"
+    return "$rc"
+}
+trap cleanup EXIT
+
+# Usage: check_zero_byte_ramdisk_bins <ramdisk_mount_dir> [binary_name ...]
+# Fails if any regular file with one of the given names is empty (0 bytes).
 check_zero_byte_ramdisk_bins() {
     local ramdisk_dir="$1"
-    local targets=("asr" "hdik" "nvram" "syslogd")
+    shift
+    local targets=("$@")
     local empty_files=()
+    local bin_name found_path
+
+    if (( ${#targets[@]} == 0 )); then
+        targets=("asr" "hdik" "nvram" "syslogd")
+    fi
 
     if [[ -z "$ramdisk_dir" || ! -d "$ramdisk_dir" ]]; then
         echo "ERROR: Ramdisk mount directory not found: '$ramdisk_dir'" >&2
@@ -42,11 +70,12 @@ check_zero_byte_ramdisk_bins() {
     done
 
     if (( ${#empty_files[@]} > 0 )); then
-        echo "ERROR: Detected 0-byte placeholder binary(ies) in mounted ramdisk before asr64_patcher:" >&2
+        echo "ERROR: Detected 0-byte placeholder binary(ies) in mounted ramdisk before patching:" >&2
         for f in "${empty_files[@]}"; do
             echo "  - $f (0 bytes)" >&2
         done
-        echo "HINT: Restore or replace these binaries in the ramdisk/IPSW source before running asr64_patcher." >&2
+        echo "HINT: The source IPSW/ramdisk may be incomplete or corrupted (partial pzb download?)." >&2
+        echo "      Re-download the Apple TV HD IPSW, check it with 'unzip -t', or replace these binaries." >&2
         return 1
     fi
 }
@@ -125,7 +154,6 @@ fi
 
 # ---------------------------------------------------------------- plist helper
 PLH="$(mktemp --suffix=.py)"
-trap 'rm -f "$PLH"' EXIT
 cat > "$PLH" <<'PY'
 import copy
 import plistlib
@@ -171,11 +199,11 @@ sudo rm -rf work
 if [ -e "$OTA" ]; then
     OTA="$(realpath "$OTA")"
 else
+    OTA_URL="$OTA"
     DL_DIR="$(mktemp -d)"
-    trap 'rm -rf "$PLH" "$DL_DIR"' EXIT
-    wget -P "$DL_DIR" "$OTA"
+    wget -P "$DL_DIR" "$OTA_URL"
     OTA="$(find "$DL_DIR" -maxdepth 1 -type f | head -n 1)"
-    [ -n "$OTA" ] || die "Failed to download OTA from $OTA"
+    [ -n "$OTA" ] || die "Failed to download OTA from $OTA_URL"
 fi
 
 if [ -e "$HD_IPSW" ]; then
@@ -299,35 +327,38 @@ for identity in $(seq 0 $((n_ident - 1))); do
     rm -f decrypted.dmg "${ipsw_restoretrustcache}.dec"
     "$BIN/img4" -i "$ipsw_restoreramdisk" -o decrypted.dmg
 
-    mnt="$(mktemp -d)"
-    sudo mount -t hfsplus -o loop,rw decrypted.dmg "$mnt" \
+    MNT="$(mktemp -d)"
+    sudo mount -t hfsplus -o loop,rw decrypted.dmg "$MNT" \
         || die "rw mount of ramdisk failed (journaled?). Consider libdmg-hfsplus 'hfsplus' instead."
 
-    if ! check_zero_byte_ramdisk_bins "$mnt"; then
-        sudo umount "$mnt" 2>/dev/null || true
-        rmdir "$mnt" 2>/dev/null || true
-        rm -f decrypted.dmg "${ipsw_restoretrustcache}.dec"
-        die "Aborting before asr64_patcher due to 0-byte ramdisk binary"
+    # Binaries we are about to patch/sign must not be 0-byte placeholders.
+    # (cleanup trap unmounts $MNT if this dies)
+    zero_check_targets=(asr hdik nvram syslogd)
+    if [ "${major_version:-0}" -ge 15 ]; then
+        zero_check_targets+=("restored${restored_suffix}")
     fi
+    check_zero_byte_ramdisk_bins "$MNT" "${zero_check_targets[@]}" \
+        || die "Aborting before asr64_patcher due to 0-byte ramdisk binary"
 
-    sudo "$BIN/asr64_patcher" "$mnt/usr/sbin/asr" "$mnt/usr/sbin/asr.patched"
-    sudo mv "$mnt/usr/sbin/asr.patched" "$mnt/usr/sbin/asr"
+    sudo "$BIN/asr64_patcher" "$MNT/usr/sbin/asr" "$MNT/usr/sbin/asr.patched"
+    sudo mv "$MNT/usr/sbin/asr.patched" "$MNT/usr/sbin/asr"
 
     if [ "${major_version:-0}" -ge 15 ]; then
-        rb="$mnt/usr/local/bin/restored${restored_suffix}"
+        rb="$MNT/usr/local/bin/restored${restored_suffix}"
         sudo "$BIN/restored_external64_patcher" "$rb" "$rb.patched"
         sudo mv "$rb.patched" "$rb"
-        sudo "$BIN/ldid" -s "$rb" "$mnt/usr/sbin/asr"
-        sudo chmod 755 "$rb" "$mnt/usr/sbin/asr"
+        sudo "$BIN/ldid" -s "$rb" "$MNT/usr/sbin/asr"
+        sudo chmod 755 "$rb" "$MNT/usr/sbin/asr"
     else
-        sudo "$BIN/ldid" -s "$mnt/usr/sbin/asr"
-        sudo chmod 755 "$mnt/usr/sbin/asr"
+        sudo "$BIN/ldid" -s "$MNT/usr/sbin/asr"
+        sudo chmod 755 "$MNT/usr/sbin/asr"
     fi
 
-    "$BIN/trustcache" create -v 1 "${ipsw_restoretrustcache}.dec" "$mnt"
+    "$BIN/trustcache" create -v 1 "${ipsw_restoretrustcache}.dec" "$MNT"
     sync
-    sudo umount "$mnt"
-    rmdir "$mnt"
+    sudo umount "$MNT"
+    rmdir "$MNT"
+    MNT=""
 
     "$BIN/img4" -i decrypted.dmg -o "$ipsw_restoreramdisk" -A -T rdsk
     "$BIN/img4" -i "${ipsw_restoretrustcache}.dec" -o "$ipsw_restoretrustcache" -A -T rtsc
@@ -346,10 +377,3 @@ sudo rm -rf work
 
 echo "Done! Output IPSW: $OUT"
 echo "Flash in pwned DFU using your Linux futurerestore build (specify SEP manually and verify SHSH/BuildManifest)."
-```[cite: 3]
-
-### Как проверить изменения:
-1. Запусти `bash -n makeipsw_linux.sh` — команда должна завершиться без ошибок с кодом возврата `0`.
-2. После обновления файла можешь сразу закоммитить и запушить его в ветку `main` (`git add makeipsw_linux.sh && git commit -m "Check for 0-byte ramdisk binaries before asr64_patcher" && git push`).
-
-<FollowUp label="Подготовить патч для автозамены 0-байтных бинарников из локальной папки?" query="Допиши в makeipsw_linux.sh автоматическую замену 0-байтных бинарников в ramdisk из локальной папки перед asr64_patcher."/>
