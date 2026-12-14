@@ -1,0 +1,61 @@
+name: Build Apple TV 4K IPSW (macOS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ota_url:
+        description: "http://updates-http.cdn-apple.com/2020SummerSeed/patches/061-92077/73A5B815-38F1-4474-812D-F24E5A88575C/com_apple_MobileAsset_SoftwareUpdate/8988ef3518b1f20f95c66d03be3c15eb4e1be2a0.zip"
+        required: true
+      hd_ipsw_url:
+        description: "https://updates.cdn-apple.com/2020SummerSeed/fullrestores/061-92142/5EB0BEFA-C8BC-4FF4-949A-D37D8776EEF1/AppleTV5,3_13.4.8_17M61_Restore.ipsw"
+        required: true
+
+jobs:
+  disk-canary:
+    runs-on: macos-15-intel
+    steps:
+      - name: Check disk before anything
+        run: df -h /
+      - name: Clone original script repo (just for template.dmg)
+        run: git clone --depth 1 https://github.com/verygenericname/TV4K_IPSW_Script.git repo
+      - name: Canary — grow a copy of template.dmg to 15000m and measure real usage
+        run: |
+          cp repo/template.dmg canary.dmg
+          hdiutil resize -size 15000m canary.dmg
+          echo "--- apparent file size ---"
+          ls -lh canary.dmg
+          echo "--- actual disk blocks used (du) ---"
+          du -h canary.dmg
+          echo "--- free space after resize ---"
+          df -h /
+
+  build:
+    needs: disk-canary
+    runs-on: macos-15-intel
+    timeout-minutes: 180
+    steps:
+      - name: Free up preinstalled SDK junk (Xcode extras, Android, etc.)
+        run: |
+          df -h /
+          sudo rm -rf /Applications/Xcode_* /Users/runner/Library/Android \
+            /usr/local/lib/node_modules /opt/ghc /usr/share/dotnet \
+            "$AGENT_TOOLSDIRECTORY" 2>/dev/null || true
+          df -h /
+
+      - name: Clone the original build script
+        run: git clone --depth 1 https://github.com/verygenericname/TV4K_IPSW_Script.git repo
+
+      - name: Run makeipsw.sh
+        working-directory: repo
+        run: |
+          chmod +x makeipsw.sh
+          ./makeipsw.sh "${{ inputs.ota_url }}" "${{ inputs.hd_ipsw_url }}"
+          ls -lh ipsws/
+
+      - name: Upload built IPSW
+        uses: actions/upload-artifact@v4
+        with:
+          name: AppleTV4K-ipsw
+          path: repo/ipsws/*.ipsw
+          retention-days: 7
+          compression-level: 0
