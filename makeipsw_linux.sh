@@ -1,22 +1,31 @@
 #!/usr/bin/env bash
 # Linux (Ubuntu x86_64) port of makeipsw.sh for Apple TV 4K (AppleTV6,2).
-# STATUS: WORK IN PROGRESS / COMMUNITY DRAFT.
+# STATUS: WORK IN PROGRESS / COMMUNITY DRAFT. Not tested on hardware.
 #
 # Usage:
 #   ./makeipsw_linux.sh --check
 #   ./makeipsw_linux.sh <ota.zip | url> <appletv_hd.ipsw | url>
 #
 # Required binaries in $BIN (default: ./Linux, x86_64):
-#   img4 pzb ldid trustcache asr64_patcher restored_external64_patcher
+#   img4 pzb ldid trustcache asr64_patcher restored_external64_patcher hfstar
+#   (hfstar is built from https://github.com/0x09/hfsfuse with libarchive-dev;
+#    it reads HFS+ images INCLUDING transparently compressed files)
+#   ota  (optional, only for the default AA_EXTRACT; see tools/aa_extract_apple_ota.sh)
 #
 # Required system packages:
-#   python3 unzip zip wget
+#   python3 unzip zip wget tar hfsprogs (mkfs.hfsplus), libarchive13t64 (runtime of hfstar)
 #
-# Pluggable hooks (must be set by user on Linux):
+# Pluggable hooks:
 #   AA_EXTRACT      Command called as: $AA_EXTRACT <payload-file> (cwd = rootfs dir)
-#                   Must unpack Apple Archive / yaa payload preserving permissions & symlinks.
+#                   Must unpack the OTA payload preserving permissions & symlinks.
+#                   Default: tools/aa_extract_apple_ota.sh if $BIN/ota exists.
 #   ROOTFS_BUILDER  Command called as: $ROOTFS_BUILDER <rootfs_dir> <template.dmg> <out.dmg> [volume_name]
 #                   Must produce a restore-ready APFS rootfs DMG.
+#                   (No reliable Linux implementation yet; may be run on a Mac.)
+#
+# Optional environment:
+#   RD_EXTRA_MB     Headroom (MB) added on top of the extracted ramdisk size when
+#                   creating the rebuilt HFS+ image (default 12)
 
 set -euo pipefail
 
@@ -24,7 +33,7 @@ die()  { echo "ERROR: $*" >&2; exit 1; }
 warn() { echo "WARNING: $*" >&2; }
 
 # ------------------------------------------------------------------ cleanup
-# One EXIT trap for everything: temp helper, download dir, and a still-mounted ramdisk.
+# One EXIT trap for everything: temp helper, download dir, and a still-mounted image.
 PLH=""
 DL_DIR=""
 MNT=""
@@ -43,10 +52,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Usage: check_zero_byte_ramdisk_bins <ramdisk_mount_dir> [binary_name ...]
+# Usage: check_zero_byte_bins <extracted_ramdisk_dir> [binary_name ...]
 # Fails if any regular file with one of the given names is empty (0 bytes).
-check_zero_byte_ramdisk_bins() {
-    local ramdisk_dir="$1"
+# After hfstar extraction this should never trigger; if it does, the file is
+# either genuinely empty in the source or uses an HFS+ compression type that
+# hfstar could not decode.
+check_zero_byte_bins() {
+    local dir="$1"
     shift
     local targets=("$@")
     local empty_files=()
@@ -56,8 +68,8 @@ check_zero_byte_ramdisk_bins() {
         targets=("asr" "hdik" "nvram" "syslogd")
     fi
 
-    if [[ -z "$ramdisk_dir" || ! -d "$ramdisk_dir" ]]; then
-        echo "ERROR: Ramdisk mount directory not found: '$ramdisk_dir'" >&2
+    if [[ -z "$dir" || ! -d "$dir" ]]; then
+        echo "ERROR: Extracted ramdisk directory not found: '$dir'" >&2
         return 1
     fi
 
@@ -66,16 +78,16 @@ check_zero_byte_ramdisk_bins() {
             if [[ ! -s "$found_path" ]]; then
                 empty_files+=("$found_path")
             fi
-        done < <(find "$ramdisk_dir" -type f -name "$bin_name" -print0 2>/dev/null)
+        done < <(sudo find "$dir" -type f -name "$bin_name" -print0 2>/dev/null)
     done
 
     if (( ${#empty_files[@]} > 0 )); then
-        echo "ERROR: Detected 0-byte placeholder binary(ies) in mounted ramdisk before patching:" >&2
+        echo "ERROR: 0-byte binary(ies) in extracted ramdisk, cannot patch:" >&2
         for f in "${empty_files[@]}"; do
             echo "  - $f (0 bytes)" >&2
         done
-        echo "HINT: The source IPSW/ramdisk may be incomplete or corrupted (partial pzb download?)." >&2
-        echo "      Re-download the Apple TV HD IPSW, check it with 'unzip -t', or replace these binaries." >&2
+        echo "HINT: Stock Linux hfsplus shows HFS+-compressed files as empty; hfstar should have decompressed them." >&2
+        echo "      Check that hfstar was built with zlib/lzvn/lzfse support, or that the HD IPSW is not corrupted ('unzip -t')." >&2
         return 1
     fi
 }
@@ -84,12 +96,18 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$ROOT/Linux}"
 TEMPLATE="${TEMPLATE:-$ROOT/template.dmg}"
 VOLUME_NAME="${VOLUME_NAME:-TV_RESTORE_OTA}"
+RD_EXTRA_MB="${RD_EXTRA_MB:-12}"
+
+# Default AA_EXTRACT: apple-ota wrapper, if its binary is present.
+if [ -z "${AA_EXTRACT:-}" ] && [ -x "$ROOT/tools/aa_extract_apple_ota.sh" ] && [ -x "$BIN/ota" ]; then
+    AA_EXTRACT="$ROOT/tools/aa_extract_apple_ota.sh"
+fi
 
 check_env() {
     local missing=0
 
     echo "=== Checking tools in $BIN ==="
-    for t in img4 pzb ldid trustcache asr64_patcher restored_external64_patcher; do
+    for t in img4 pzb ldid trustcache asr64_patcher restored_external64_patcher hfstar; do
         if [ -x "$BIN/$t" ]; then
             echo "  [OK] $BIN/$t"
         else
@@ -99,11 +117,11 @@ check_env() {
     done
 
     echo "=== Checking system utilities ==="
-    for t in python3 unzip zip wget; do
+    for t in python3 unzip zip wget tar sudo mkfs.hfsplus mountpoint; do
         if command -v "$t" >/dev/null 2>&1; then
             echo "  [OK] $t"
         else
-            echo "  [MISSING] $t (install via apt)"
+            echo "  [MISSING] $t (install via apt; mkfs.hfsplus is in 'hfsprogs')"
             missing=1
         fi
     done
@@ -112,7 +130,7 @@ check_env() {
     if [ -n "${AA_EXTRACT:-}" ]; then
         echo "  [OK] AA_EXTRACT=$AA_EXTRACT"
     else
-        echo "  [MISSING] AA_EXTRACT (set path/command to unpack Apple Archive / yaa payloads)"
+        echo "  [MISSING] AA_EXTRACT (put a patched 'ota' in $BIN, or set a command that unpacks OTA payloads)"
         missing=1
     fi
 
@@ -221,8 +239,8 @@ ipsw_version=$(pget AssetData/boot/BuildManifest.plist ProductVersion)
 major_version=$(echo "$ipsw_version" | grep -oE '^[0-9]+')
 echo "OTA: tvOS $ipsw_version ($ipsw_buildnumber)"
 
-if [ "${major_version:-0}" -lt 14 ]; then
-    warn "tvOS $ipsw_version uses yaa/older payload layout; verify AA_EXTRACT supports it."
+if [ "${major_version:-0}" -ge 15 ]; then
+    warn "tvOS $ipsw_version OTAs use YAA payloads; verify AA_EXTRACT supports them."
 fi
 
 mkdir -p AssetData/rootfs
@@ -307,8 +325,12 @@ mv "$tv4_restoreramdisk" ipsw/arm64SURamDisk.dmg
 mv "$tv4_updateramdisk"  ipsw/arm64SURamDisk2.dmg
 
 # ------------------------------------------------ patch restore/update ramdisk
-# NOTE: Linux kernel hfsplus rw mount can fail on journaled/dirty images.
-# If mount fails here, adapt this block to use libdmg-hfsplus (`hfsplus`).
+# Apple ramdisks contain HFS+-compressed files (decmpfs). The Linux kernel
+# hfsplus driver shows those as 0-byte files, so the image is NOT patched in
+# place. Instead:
+#   1. hfstar unpacks the image to a tar WITH decompression,
+#   2. the tree is patched/signed and the trustcache is built from it,
+#   3. a fresh HFS+ image (mkfs.hfsplus) is filled from the tree.
 cd "$ROOT/work/ipsw"
 n_ident=$(plen BuildManifest.plist BuildIdentities)
 for identity in $(seq 0 $((n_ident - 1))); do
@@ -324,41 +346,59 @@ for identity in $(seq 0 $((n_ident - 1))); do
 
     [ -f "${ipsw_restoreramdisk}.rdsk-done" ] && continue
 
-    rm -f decrypted.dmg "${ipsw_restoretrustcache}.dec"
+    sudo rm -rf rd_tree
+    rm -f decrypted.dmg rd.tar rd_new.dmg "${ipsw_restoretrustcache}.dec"
     "$BIN/img4" -i "$ipsw_restoreramdisk" -o decrypted.dmg
 
-    MNT="$(mktemp -d)"
-    sudo mount -t hfsplus -o loop,rw decrypted.dmg "$MNT" \
-        || die "rw mount of ramdisk failed (journaled?). Consider libdmg-hfsplus 'hfsplus' instead."
+    # 1. unpack with decompression
+    mkdir rd_tree
+    "$BIN/hfstar" decrypted.dmg rd.tar || die "hfstar failed to read the ramdisk image"
+    sudo tar -xpf rd.tar --numeric-owner --warning=no-unknown-keyword -C rd_tree \
+        || die "failed to extract ramdisk tar"
+    rm -f rd.tar
 
-    # Binaries we are about to patch/sign must not be 0-byte placeholders.
-    # (cleanup trap unmounts $MNT if this dies)
+    # 2. sanity check, patch, sign, trustcache
     zero_check_targets=(asr hdik nvram syslogd)
     if [ "${major_version:-0}" -ge 15 ]; then
         zero_check_targets+=("restored${restored_suffix}")
     fi
-    check_zero_byte_ramdisk_bins "$MNT" "${zero_check_targets[@]}" \
+    check_zero_byte_bins rd_tree "${zero_check_targets[@]}" \
         || die "Aborting before asr64_patcher due to 0-byte ramdisk binary"
 
-    sudo "$BIN/asr64_patcher" "$MNT/usr/sbin/asr" "$MNT/usr/sbin/asr.patched"
-    sudo mv "$MNT/usr/sbin/asr.patched" "$MNT/usr/sbin/asr"
+    sudo "$BIN/asr64_patcher" rd_tree/usr/sbin/asr rd_tree/usr/sbin/asr.patched
+    sudo mv rd_tree/usr/sbin/asr.patched rd_tree/usr/sbin/asr
 
     if [ "${major_version:-0}" -ge 15 ]; then
-        rb="$MNT/usr/local/bin/restored${restored_suffix}"
+        rb="rd_tree/usr/local/bin/restored${restored_suffix}"
         sudo "$BIN/restored_external64_patcher" "$rb" "$rb.patched"
         sudo mv "$rb.patched" "$rb"
-        sudo "$BIN/ldid" -s "$rb" "$MNT/usr/sbin/asr"
-        sudo chmod 755 "$rb" "$MNT/usr/sbin/asr"
+        sudo "$BIN/ldid" -s "$rb" rd_tree/usr/sbin/asr
+        sudo chmod 755 "$rb" rd_tree/usr/sbin/asr
     else
-        sudo "$BIN/ldid" -s "$MNT/usr/sbin/asr"
-        sudo chmod 755 "$MNT/usr/sbin/asr"
+        sudo "$BIN/ldid" -s rd_tree/usr/sbin/asr
+        sudo chmod 755 rd_tree/usr/sbin/asr
     fi
 
-    "$BIN/trustcache" create -v 1 "${ipsw_restoretrustcache}.dec" "$MNT"
+    sudo "$BIN/trustcache" create -v 1 "${ipsw_restoretrustcache}.dec" rd_tree
+
+    # 3. rebuild a fresh HFS+ image from the (now uncompressed) tree
+    # Size comes from the UNCOMPRESSED tree (the original image was smaller
+    # because its files were HFS+-compressed), plus headroom for HFS+ metadata.
+    tree_bytes=$(sudo du -s --block-size=1 rd_tree | cut -f1)
+    rd_size=$(( tree_bytes + RD_EXTRA_MB * 1024 * 1024 ))
+    rd_size=$(( (rd_size + 4095) / 4096 * 4096 ))
+    truncate -s "$rd_size" rd_new.dmg
+    mkfs.hfsplus -v ramdisk rd_new.dmg >/dev/null || die "mkfs.hfsplus failed"
+    MNT="$(mktemp -d)"
+    sudo mount -t hfsplus -o loop,rw rd_new.dmg "$MNT" || die "mount of the new ramdisk image failed"
+    sudo cp -a rd_tree/. "$MNT"/ \
+        || die "copy into new ramdisk failed (image too small? try RD_EXTRA_MB=32)"
     sync
     sudo umount "$MNT"
     rmdir "$MNT"
     MNT=""
+    sudo rm -rf rd_tree
+    mv rd_new.dmg decrypted.dmg
 
     "$BIN/img4" -i decrypted.dmg -o "$ipsw_restoreramdisk" -A -T rdsk
     "$BIN/img4" -i "${ipsw_restoretrustcache}.dec" -o "$ipsw_restoretrustcache" -A -T rtsc
