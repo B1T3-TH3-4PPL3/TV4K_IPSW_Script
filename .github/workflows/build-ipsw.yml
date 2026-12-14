@@ -34,6 +34,9 @@ jobs:
     runs-on: macos-15-intel
     timeout-minutes: 180
     steps:
+      - name: Check out this repository
+        uses: actions/checkout@v4
+
       - name: Free up preinstalled SDK junk (Xcode extras, Android, etc.)
         run: |
           df -h /
@@ -44,6 +47,9 @@ jobs:
 
       - name: Clone the original build script
         run: git clone --depth 1 https://github.com/verygenericname/TV4K_IPSW_Script.git repo
+
+      - name: Patch OTA extraction and disk cleanup
+        run: bash scripts/patch-upstream-makeipsw.sh repo/makeipsw.sh
 
       - name: Run makeipsw.sh
         working-directory: repo
